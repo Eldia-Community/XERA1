@@ -6,7 +6,9 @@
  *  - les images sont redimensionnées et réencodées en WebP jusqu'à passer
  *    sous leur limite (rien n'est envoyé en taille d'origine inutilement) ;
  *  - les GIF animés gardent leur animation, avec une limite dédiée ;
- *  - une vidéo trop lourde est réencodée dans le navigateur (720p) ;
+ *  - une vidéo trop lourde OU trop « riche » (plus de 720p, débit élevé) est
+ *    réencodée dans le navigateur en 720p à ~1,2 Mb/s : chaque lecture dans le
+ *    fil coûte de la bande passante Supabase (egress), d'où ce plafond bas ;
  *    si elle reste trop lourde, un message clair l'explique.
  */
 
@@ -17,6 +19,10 @@ export const LIMITS = {
   gifMaxBytes: 8 * MB,
   videoMaxBytes: 48 * MB, // marge sous les 50 Mo du bucket
   videoMaxSeconds: 5 * 60,
+  videoMaxSide: 1280, // 720p
+  videoTargetBps: 1_200_000, // débit vidéo visé après compression
+  videoLightBps: 1_600_000, // en dessous (et ≤ 720p), la vidéo est envoyée telle quelle
+  videoLightBytes: 3 * MB, // vidéos minuscules : jamais réencodées
   inputMaxBytes: 1024 * MB, // au-delà, on ne tente même pas
 };
 
@@ -109,6 +115,29 @@ function videoMeta(file) {
   });
 }
 
+/**
+ * La vidéo mérite-t-elle d'être réencodée avant l'envoi ? Oui si elle dépasse la
+ * limite, fait plus de 720p ou a un débit moyen élevé (vidéos de téléphone en
+ * 1080p/4K : 10 à 20 Mb/s). En cas de doute (métadonnées illisibles), on tente.
+ */
+export async function videoNeedsCompression(file) {
+  if (file.size > LIMITS.videoMaxBytes) return true;
+  if (file.size <= LIMITS.videoLightBytes) return false;
+  let v;
+  try {
+    const meta = await videoMeta(file);
+    v = meta.v;
+    const { duration, width, height } = meta;
+    if (!Number.isFinite(duration) || duration <= 0) return true;
+    const bps = (file.size * 8) / duration;
+    return Math.max(width, height) > LIMITS.videoMaxSide || bps > LIMITS.videoLightBps;
+  } catch {
+    return true;
+  } finally {
+    if (v) URL.revokeObjectURL(v.src);
+  }
+}
+
 /** Image tirée d'une vidéo, pour l'aperçu dans le fil et les liens partagés. Renvoie null si c'est impossible. */
 export async function videoPoster(file) {
   let video;
@@ -156,13 +185,14 @@ export async function compressVideo(file, { maxBytes = LIMITS.videoMaxBytes, onP
     URL.revokeObjectURL(v.src);
     throw new Error(`Vidéo trop longue (${Math.round(duration / 60)} min). Maximum ${LIMITS.videoMaxSeconds / 60} minutes.`);
   }
-  const scale = Math.min(1, 1280 / Math.max(width, height));
+  const scale = Math.min(1, LIMITS.videoMaxSide / Math.max(width, height));
   const canvas = document.createElement('canvas');
   canvas.width = Math.round((width * scale) / 2) * 2;
   canvas.height = Math.round((height * scale) / 2) * 2;
   const ctx = canvas.getContext('2d');
-  // Débit visé : 85 % de la limite répartis sur la durée (plafonné à 2,5 Mb/s).
-  const videoBitsPerSecond = Math.max(350_000, Math.min(2_500_000, Math.floor(((maxBytes * 0.85 * 8) / duration) - 96_000)));
+  // Débit visé : 85 % de la limite répartis sur la durée, plafonné à ~1,2 Mb/s
+  // (assez net en 720p sur mobile, 2 à 10 fois plus léger qu'une vidéo de téléphone).
+  const videoBitsPerSecond = Math.max(350_000, Math.min(LIMITS.videoTargetBps, Math.floor(((maxBytes * 0.85 * 8) / duration) - 96_000)));
 
   const stream = canvas.captureStream(30);
   try {
@@ -172,7 +202,7 @@ export async function compressVideo(file, { maxBytes = LIMITS.videoMaxBytes, onP
   } catch {
     /* vidéo sans son */
   }
-  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond, audioBitsPerSecond: 96_000 });
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond, audioBitsPerSecond: 64_000 });
   const chunks = [];
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   const done = new Promise((resolve) => (rec.onstop = resolve));
@@ -234,7 +264,16 @@ export async function prepareUpload(file, { folder = 'content', onProgress, pres
     return { file: out, kind: 'image', compressed: out !== file };
   }
 
-  if (file.size <= LIMITS.videoMaxBytes) return { file, kind: 'video', compressed: false };
-  const out = await compressVideo(file, { onProgress });
+  if (!(await videoNeedsCompression(file))) return { file, kind: 'video', compressed: false };
+  let out;
+  try {
+    out = await compressVideo(file, { onProgress });
+  } catch (error) {
+    // Navigateur incapable de compresser : une vidéo sous la limite part telle quelle.
+    if (file.size <= LIMITS.videoMaxBytes) return { file, kind: 'video', compressed: false };
+    throw error;
+  }
+  // Réencodage parfois plus lourd qu'une vidéo déjà bien compressée : on garde la plus légère.
+  if (out.size >= file.size && file.size <= LIMITS.videoMaxBytes) return { file, kind: 'video', compressed: false };
   return { file: out, kind: 'video', compressed: true };
 }

@@ -86,7 +86,7 @@ function FeedVideo({ src, poster, onOpen, onPlaybackEvent }) {
         muted={muted}
         loop
         playsInline
-        preload="metadata"
+        preload="none"
         controls={!muted}
         onClick={(e) => e.stopPropagation()}
         onTimeUpdate={(event) => {

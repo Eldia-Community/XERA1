@@ -59,7 +59,7 @@ export default function MediaViewer({
       <div className="viewer-shell" onClick={(event) => event.stopPropagation()}>
         <div className="viewer-media-stage">
           {type === 'video' ? (
-            <video key={src} src={src} poster={poster || undefined} controls autoPlay playsInline preload="auto" aria-label={alt || title || 'Vidéo'} />
+            <video key={src} src={src} poster={poster || undefined} controls autoPlay playsInline preload="metadata" aria-label={alt || title || 'Vidéo'} />
           ) : (
             <img key={src} src={src} alt={alt} draggable="false" />
           )}

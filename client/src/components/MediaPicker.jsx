@@ -3,7 +3,7 @@ import Icon from './Icon';
 import { IconButton } from './ui';
 import { uploadMedia } from '../services/data';
 import { inspectC2PAFile } from '../services/c2pa';
-import { LIMITS, formatBytes } from '../lib/compress';
+import { formatBytes, videoNeedsCompression } from '../lib/compress';
 import { useAuth } from '../contexts/AuthContext';
 import { useUi } from '../contexts/UiContext';
 import { isGifProfilePhoto, isSupportedProfilePhoto, profilePhotoAccept } from '../lib/profileMedia';
@@ -34,8 +34,8 @@ export default function MediaPicker({ value, onChange, folder = 'content', label
     try {
       const c2pa = await inspectC2PAFile(file);
       setPhase('upload');
-      const big = file.type.startsWith('video/') && file.size > LIMITS.videoMaxBytes;
-      if (big && c2pa.status === 'absent') {
+      const big = file.type.startsWith('video/') && c2pa.status === 'absent' && await videoNeedsCompression(file);
+      if (big) {
         toast('info', 'Compression de la vidéo', `${formatBytes(file.size)} : elle est compressée avant l’envoi, gardez la page ouverte.`);
       }
       const uploaded = await uploadMedia(user.id, file, folder, {
